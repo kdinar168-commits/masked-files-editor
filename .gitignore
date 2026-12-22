@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+demo_input/
+output/
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.mp3
+!sample_assets/**
+.DS_Store

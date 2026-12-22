@@ -1,0 +1,56 @@
+name: Render Masked Files Reel
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_folder:
+        description: "Episode folder inside episodes/ (e.g. ep001)"
+        required: true
+        default: "ep001"
+      layout:
+        description: "Evidence layout (pip or cutaway)"
+        required: false
+        default: "pip"
+      trim_silence:
+        description: "Remove silent pauses automatically"
+        required: false
+        default: "true"
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg, fonts, and Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-liberation fonts-dejavu-core
+          pip install -q pillow numpy faster-whisper
+
+      - name: Render Reel
+        run: |
+          EP="episodes/${{ github.event.inputs.episode_folder }}"
+          EXTRA=""
+          if [ "${{ github.event.inputs.trim_silence }}" = "true" ]; then
+            EXTRA="--trim-silence"
+          fi
+          python3 render_masked_files.py \
+            --clips-dir "$EP/clips" \
+            --evidence-dir "$EP/evidence" \
+            --episode "$EP/episode.json" \
+            --output "output/masked_files_${{ github.event.inputs.episode_folder }}.mp4" \
+            --layout "${{ github.event.inputs.layout }}" \
+            $EXTRA
+
+      - name: Upload finished Reel MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: masked-files-${{ github.event.inputs.episode_folder }}
+          path: output/masked_files_${{ github.event.inputs.episode_folder }}.mp4

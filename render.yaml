@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: masked-files-editor-mcp
+    env: docker
+    plan: starter
+    healthCheckPath: /health
+    envVars:
+      - key: MASKED_FILES_API_KEY
+        generateValue: true
+      - key: MAX_STORED_JOBS
+        value: "10"
