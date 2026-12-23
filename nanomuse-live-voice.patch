@@ -1,0 +1,230 @@
+diff --git a/android/src/android/app/src/main/java/com/openminis/app/ui/chat/ChatScreen.kt b/android/src/android/app/src/main/java/com/openminis/app/ui/chat/ChatScreen.kt
+index 7999da3..a90ec20 100644
+--- a/android/src/android/app/src/main/java/com/openminis/app/ui/chat/ChatScreen.kt
++++ b/android/src/android/app/src/main/java/com/openminis/app/ui/chat/ChatScreen.kt
+@@ -3,6 +3,7 @@ package com.openminis.app.ui.chat
+ // nanoMuse: equipment rows reuse the file mention picker.
+ import androidx.compose.material.icons.filled.Computer
+ import androidx.compose.material.icons.filled.Smartphone
++import androidx.compose.material.icons.filled.Call
+ import android.content.Intent
+ import android.content.pm.PackageManager
+ import android.graphics.BitmapFactory
+@@ -609,6 +610,7 @@ fun ChatScreen(
+     val nmShowVoiceInput by io.github.nanomuse.speech.rememberShowVoiceInputButton() // nanoMuse: off by default so keyboard dictation is preferred
+     val nmReplyTts = remember { com.openminis.app.speech.ReadAloudPlayer(context) }
+     DisposableEffect(nmReplyTts) { onDispose { nmReplyTts.shutdown() } }
++    com.openminis.app.ui.chat.voice.LiveVoiceCallOverlay(viewModel) // live voice call (Darija loop)
+     val nmLastAssistantId = messages.lastOrNull { it.role == "assistant" }?.id
+     var nmSpokenUpTo by remember(nmLastAssistantId) { mutableStateOf(0) }
+     LaunchedEffect(nmLastAssistantId, nmReadReplies, nmTtsFinalOnly) {
+@@ -6714,6 +6716,18 @@ fun ChatScreen(
+                         val nmVoiceToggleAllowed = io.github.nanomuse.speech.NanoMuseSpeechPrefs
+                             .shouldShowComposerMic(nmShowVoiceInput, com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive)
+                         val nmPillBusy = nmPill && (inputText.isNotBlank() || attachments.isNotEmpty() || isStreaming || !nmVoiceToggleAllowed)
++                        // Live voice call button (always visible): continuous Darija loop, agent acts via Hands.
++                        if (com.openminis.app.speech.SpeechRecognitionManager.hasMicrophoneHardware && !nmPillBusy) {
++                            Box(
++                                modifier = Modifier.size(38.dp).background(ChatColors.inputIconBg, CircleShape)
++                                    .border(0.5.dp, ChatColors.inputIconBorder, CircleShape).clip(CircleShape)
++                                    .clickable { com.openminis.app.ui.chat.voice.LiveVoiceCallState.active.value = true },
++                                contentAlignment = Alignment.Center,
++                            ) {
++                                Icon(Icons.Default.Call, contentDescription = "Live voice call", tint = ChatColors.primaryText, modifier = Modifier.size(19.dp))
++                            }
++                            Spacer(modifier = Modifier.width(6.dp))
++                        }
+                         if (com.openminis.app.speech.SpeechRecognitionManager.hasMicrophoneHardware && nmVoiceToggleAllowed && !nmPillBusy) {
+                             MicButton(
+                                 isRecording = !com.openminis.app.ui.chat.voice.VoiceModePrefs.isVoiceActive &&
+diff --git a/android/src/android/app/src/main/java/com/openminis/app/ui/chat/voice/LiveVoiceCall.kt b/android/src/android/app/src/main/java/com/openminis/app/ui/chat/voice/LiveVoiceCall.kt
+new file mode 100644
+index 0000000..dac7ca0
+--- /dev/null
++++ b/android/src/android/app/src/main/java/com/openminis/app/ui/chat/voice/LiveVoiceCall.kt
+@@ -0,0 +1,185 @@
++package com.openminis.app.ui.chat.voice
++
++import android.Manifest
++import android.content.pm.PackageManager
++import androidx.activity.compose.rememberLauncherForActivityResult
++import androidx.activity.result.contract.ActivityResultContracts
++import androidx.compose.foundation.background
++import androidx.compose.foundation.clickable
++import androidx.compose.foundation.layout.Arrangement
++import androidx.compose.foundation.layout.Box
++import androidx.compose.foundation.layout.Column
++import androidx.compose.foundation.layout.Spacer
++import androidx.compose.foundation.layout.fillMaxSize
++import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.padding
++import androidx.compose.foundation.layout.size
++import androidx.compose.foundation.shape.CircleShape
++import androidx.compose.material.icons.Icons
++import androidx.compose.material.icons.filled.CallEnd
++import androidx.compose.material.icons.filled.Mic
++import androidx.compose.material3.Icon
++import androidx.compose.material3.Text
++import androidx.compose.runtime.Composable
++import androidx.compose.runtime.LaunchedEffect
++import androidx.compose.runtime.collectAsState
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableIntStateOf
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.setValue
++import androidx.compose.ui.Alignment
++import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.clip
++import androidx.compose.ui.graphics.Color
++import androidx.compose.ui.platform.LocalContext
++import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextAlign
++import androidx.compose.ui.unit.dp
++import androidx.compose.ui.unit.sp
++import androidx.compose.ui.window.Dialog
++import androidx.compose.ui.window.DialogProperties
++import androidx.core.content.ContextCompat
++import com.openminis.app.speech.RecognitionError
++import com.openminis.app.speech.SpeechRecognitionManager
++import com.openminis.app.speech.VoiceOutputState
++import com.openminis.app.ui.chat.ChatViewModel
++import java.util.Locale
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.suspendCancellableCoroutine
++import kotlin.coroutines.resume
++
++/** Live voice call: continuous Darija loop — listen -> agent acts (Hands) -> speak -> listen.
++ *  Tap the orb to interrupt (stops speech / cancels the run, listens again). */
++object LiveVoiceCallState {
++    val active = kotlinx.coroutines.flow.MutableStateFlow(false)
++}
++
++private enum class CallPhase { LISTENING, THINKING }
++
++@Composable
++fun LiveVoiceCallOverlay(viewModel: ChatViewModel) {
++    val active by LiveVoiceCallState.active.collectAsState()
++    if (!active) return
++    val context = LocalContext.current
++    var phase by remember { mutableStateOf(CallPhase.LISTENING) }
++    var lastHeard by remember { mutableStateOf("") }
++    var status by remember { mutableStateOf("كنسمعك… هضر بالدارجة") }
++    var interruptTick by remember { mutableIntStateOf(0) }
++    var micGranted by remember {
++        mutableStateOf(
++            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
++                PackageManager.PERMISSION_GRANTED,
++        )
++    }
++    val permLauncher = rememberLauncherForActivityResult(
++        ActivityResultContracts.RequestPermission(),
++    ) { granted -> micGranted = granted }
++    val levels by SpeechRecognitionManager.audioLevels.collectAsState()
++    val level = levels.lastOrNull() ?: 0f
++
++    fun endCall() {
++        SpeechRecognitionManager.cancelRecording()
++        VoiceOutputState.setMuted(true)
++        LiveVoiceCallState.active.value = false
++    }
++
++    LaunchedEffect(Unit) {
++        if (!micGranted) permLauncher.launch(Manifest.permission.RECORD_AUDIO)
++    }
++
++    LaunchedEffect(micGranted) {
++        if (!micGranted) { status = "خاص إذن الميكرو"; return@LaunchedEffect }
++        VoiceOutputState.init(context)
++        VoiceOutputState.setMuted(true) // NO voice replies: silent actions only
++        SpeechRecognitionManager.clearDegradationAndRefresh()
++        SpeechRecognitionManager.selectLocale(Locale.forLanguageTag("ar-MA"))
++        while (LiveVoiceCallState.active.value) {
++            val tickAtStart = interruptTick
++            phase = CallPhase.LISTENING
++            status = "كنسمعك… هضر بالدارجة"
++            val heard: String = suspendCancellableCoroutine { cont ->
++                SpeechRecognitionManager.startRecording(
++                    onPartialOrFinal = { text, isFinal ->
++                        if (isFinal && cont.isActive) cont.resume(text)
++                    },
++                    onError = { error, _ ->
++                        if (cont.isActive) {
++                            cont.resume(if (error == RecognitionError.NO_MATCH) "" else "")
++                        }
++                    },
++                )
++                cont.invokeOnCancellation { SpeechRecognitionManager.cancelRecording() }
++            }
++            if (!LiveVoiceCallState.active.value) break
++            if (heard.isBlank()) { delay(400); continue }
++            lastHeard = heard
++            phase = CallPhase.THINKING
++            status = "كنطبق في الهاتف بلا صوت…"
++            viewModel.sendMessage(
++                "(أمر صوتي لايف: نفذ في الهاتف بـ Hands بلا ما تجاوب بالصوت، " +
++                    "وجاوب كتابة قصير بالدارجة) " + heard,
++            )
++            // Wait for the run to start, then finish (poll so tap-interrupt works).
++            var waited = 0
++            while (!viewModel.isStreaming.value && waited < 15000 &&
++                interruptTick == tickAtStart && LiveVoiceCallState.active.value
++            ) { delay(200); waited += 200 }
++            while (viewModel.isStreaming.value &&
++                interruptTick == tickAtStart && LiveVoiceCallState.active.value
++            ) { delay(250) }
++            // No TTS: as soon as the silent run finishes, listen again.
++            delay(300)
++        }
++    }
++
++    Dialog(
++        onDismissRequest = { endCall() },
++        properties = DialogProperties(usePlatformDefaultWidth = false),
++    ) {
++        Column(
++            modifier = Modifier.fillMaxSize().background(Color(0xFF0B0B10)).padding(24.dp),
++            horizontalAlignment = Alignment.CenterHorizontally,
++            verticalArrangement = Arrangement.Center,
++        ) {
++            Text("مكالمة لايف", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
++            Spacer(Modifier.height(10.dp))
++            Text(status, color = Color(0xFFB8B8C8), fontSize = 17.sp, textAlign = TextAlign.Center)
++            Spacer(Modifier.height(44.dp))
++            val orbSize = if (phase == CallPhase.LISTENING) (120 + (level * 50).toInt()).dp else 140.dp
++            Box(
++                modifier = Modifier.size(orbSize).clip(CircleShape)
++                    .background(
++                        when (phase) {
++                            CallPhase.LISTENING -> Color(0xFF7C3AED)
++                            CallPhase.THINKING -> Color(0xFF334155)
++                        },
++                    )
++                    .clickable {
++                        // Interrupt: stop speech + cancel run, loop re-listens.
++                        interruptTick++
++                        VoiceOutputState.setMuted(true)
++                        if (viewModel.isStreaming.value) viewModel.cancelStream()
++                        if (phase == CallPhase.LISTENING) SpeechRecognitionManager.stopRecording()
++                    },
++                contentAlignment = Alignment.Center,
++            ) {
++                Icon(Icons.Default.Mic, contentDescription = "Interrupt", tint = Color.White, modifier = Modifier.size(52.dp))
++            }
++            Spacer(Modifier.height(28.dp))
++            if (lastHeard.isNotBlank()) {
++                Text("«$lastHeard»", color = Color(0xFFE5E5F0), fontSize = 16.sp, textAlign = TextAlign.Center)
++                Spacer(Modifier.height(28.dp))
++            }
++            Box(
++                modifier = Modifier.size(72.dp).clip(CircleShape).background(Color(0xFFDC2626))
++                    .clickable { endCall() },
++                contentAlignment = Alignment.Center,
++            ) {
++                Icon(Icons.Default.CallEnd, contentDescription = "End call", tint = Color.White, modifier = Modifier.size(34.dp))
++            }
++            Spacer(Modifier.height(12.dp))
++            Text("سالي المكالمة", color = Color(0xFFB8B8C8), fontSize = 14.sp)
++        }
++    }
++}
